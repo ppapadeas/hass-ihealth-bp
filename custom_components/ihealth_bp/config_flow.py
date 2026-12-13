@@ -72,7 +72,7 @@ class IHealthBPConfigFlow(ConfigFlow, domain=DOMAIN):
             return self.async_abort(reason="not_supported")
         # The cuff is only awake for ~10 s, so check the model now, not at confirm time.
         model = await async_read_model(discovery_info.device, variant)
-        if model is not None and model != MODEL:
+        if model is not None and not model.startswith(MODEL):
             await rejected.async_add(discovery_info.address)
             return self.async_abort(reason="not_supported")
         self._address, self._variant = discovery_info.address, variant

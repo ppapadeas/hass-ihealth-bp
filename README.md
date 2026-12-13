@@ -1,5 +1,10 @@
 # iHealth Blood Pressure (KN-550BT) for Home Assistant
 
+> **Fork note.** This fork adds a community patch for older KN-550BT firmware
+> (`com.jiuan.BPAV10`, model `KN-550BT 11070`), posted in issue 4 of the upstream
+> repository (NickLD/hass-ihealth-bp): per-fragment ACK wait, display-settings skip,
+> GATT retries and model prefix match. Switch back to upstream once it is merged.
+
 A HACS custom integration that syncs an **iHealth KN-550BT** blood pressure monitor with Home
 Assistant over Bluetooth — locally, through any Bluetooth adapter or ESPHome Bluetooth proxy, with no
 iHealth app or cloud account. It can replace the iHealth app completely: it imports every reading

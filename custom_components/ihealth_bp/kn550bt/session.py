@@ -85,6 +85,7 @@ class KN550BTSession:
         self._timeout = timeout
         self._transport: Transport = V2Transport() if variant is Variant.DEV else V1Transport()
         self._packets: asyncio.Queue[p.Packet] = asyncio.Queue()
+        self._acks: asyncio.Queue[int] = asyncio.Queue()
         self._pending_writes: set[asyncio.Task] = set()
         self._write_response = False
         self.info: DeviceInfo | None = None
@@ -93,6 +94,10 @@ class KN550BTSession:
 
     def _on_notify(self, _char: Any, data: bytearray) -> None:
         _LOGGER.debug("<- %s", bytes(data).hex())
+        raw = bytes(data)
+        if len(raw) == 6 and raw[0] == 0xA0 and raw[2] & 0xF0 == 0xA0:
+            # Legacy firmware acknowledges every fragment we send.
+            self._acks.put_nowait(raw[2] & 0x0F)
         packets, writes = self._transport.receive(bytes(data))
         for pkt in packets:
             self._packets.put_nowait(pkt)
@@ -109,8 +114,18 @@ class KN550BTSession:
 
     async def _request(self, stage: str, payload: bytes, *expect: int) -> p.Packet:
         try:
-            for part in self._transport.encode(payload):
+            parts = self._transport.encode(payload)
+            for i, part in enumerate(parts):
+                while not self._acks.empty():
+                    self._acks.get_nowait()
                 await self._write(part)
+                if i < len(parts) - 1 and self._variant is not Variant.DEV:
+                    # Legacy firmware drops a fragment sent before it acknowledged
+                    # the previous one, so wait for that acknowledgement.
+                    try:
+                        await asyncio.wait_for(self._acks.get(), 1.0)
+                    except TimeoutError:
+                        _LOGGER.debug("No ack for fragment %d of %d; continuing", i + 1, len(parts))
             return await self._recv(stage, *expect)
         except SessionError:
             raise
@@ -137,6 +152,18 @@ class KN550BTSession:
 
     # --- operations ------------------------------------------------------------
 
+    @staticmethod
+    async def _gatt_retry(func: Any, *args: Any, attempts: int = 3) -> Any:
+        """Retry a GATT operation; the legacy cuff often fails the first with error 133."""
+        for attempt in range(1, attempts + 1):
+            try:
+                return await func(*args)
+            except Exception as err:
+                if attempt == attempts or "Not connected" in str(err):
+                    raise  # a dropped link cannot be retried on the same connection
+                _LOGGER.debug("GATT operation failed (%s); retry %d/%d", err, attempt, attempts - 1)
+                await asyncio.sleep(0.5)
+
     async def read_device_info(self) -> DeviceInfo:
         values: dict[str, str] = {}
         try:
@@ -144,7 +171,7 @@ class KN550BTSession:
                 char = self._client.services.get_characteristic(uuid)
                 if char is None or "read" not in char.properties:
                     continue
-                raw = await self._client.read_gatt_char(char)
+                raw = await self._gatt_retry(self._client.read_gatt_char, char)
                 values[name] = bytes(raw).split(b"\0", 1)[0].decode("utf-8", "replace").strip()
         except Exception as err:
             raise SessionError("device_info", f"{type(err).__name__}: {err}") from err
@@ -169,7 +196,9 @@ class KN550BTSession:
     async def open(self) -> None:
         """Subscribe to notifications and run the mutual authentication."""
         try:
-            await self._client.start_notify(self._variant.notify_uuid, self._on_notify)
+            await self._gatt_retry(
+                self._client.start_notify, self._variant.notify_uuid, self._on_notify
+            )
         except Exception as err:
             raise SessionError("auth", f"{type(err).__name__}: {err}") from err
         r1 = make_challenge()
@@ -200,7 +229,16 @@ class KN550BTSession:
         return level if 0 < level <= 100 else 100
 
     async def get_display(self) -> DisplaySettings:
-        pkt = await self._request("display", p.cmd(p.CMD_GET_DISPLAY, 0, 0, 0), p.CMD_GET_DISPLAY)
+        try:
+            pkt = await self._request(
+                "display", p.cmd(p.CMD_GET_DISPLAY, 0, 0, 0), p.CMD_GET_DISPLAY
+            )
+        except SessionError as err:
+            if self._variant is Variant.DEV or "timed out" not in str(err):
+                raise
+            # Legacy firmware acknowledges but never answers this command.
+            _LOGGER.debug("Cuff does not support display settings; skipping")
+            return DisplaySettings(backlight=False, clock=False)
         return DisplaySettings.from_mask(pkt.data[0] if pkt.data else 0)
 
     async def set_display(self, settings: DisplaySettings) -> None:

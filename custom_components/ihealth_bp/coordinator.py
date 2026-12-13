@@ -97,6 +97,7 @@ class IHealthBPCoordinator(ActiveBluetoothDataUpdateCoordinator[None]):
         self._closed = False
         self._last_session_adv_time: float | None = None
         self._retry_connect = False
+        self._link_retries = 0
         self._connect_failure: tuple[datetime, str] | None = None
         self._cancel_connect_failure: CALLBACK_TYPE | None = None
         super().__init__(
@@ -242,6 +243,14 @@ class IHealthBPCoordinator(ActiveBluetoothDataUpdateCoordinator[None]):
                 self._defer_connect_failure(str(err))
             else:
                 self._record_failure(err.stage, str(err))
+                if (
+                    err.stage in ("device_info", "auth")
+                    and ("error=133" in str(err) or "Not connected" in str(err))
+                    and self._link_retries < 5
+                ):
+                    # The link dropped early; try again on the cuff's next advertisement.
+                    self._link_retries += 1
+                    self._retry_connect = True
         except Exception as err:  # noqa: BLE001 - never let a sync crash the coordinator
             _LOGGER.exception("Unexpected error syncing %s", self.address)
             self._record_failure("unexpected", f"{type(err).__name__}: {err}")
@@ -255,7 +264,7 @@ class IHealthBPCoordinator(ActiveBluetoothDataUpdateCoordinator[None]):
 
     async def _async_run(self, session: KN550BTSession) -> None:
         info = await session.read_device_info()
-        if info.model and info.model != MODEL:
+        if info.model and not info.model.startswith(MODEL):
             ir.async_create_issue(
                 self.hass,
                 DOMAIN,
@@ -305,6 +314,7 @@ class IHealthBPCoordinator(ActiveBluetoothDataUpdateCoordinator[None]):
         if self.delete_after_import and readings:
             await session.delete_readings()
 
+        self._link_retries = 0
         self.state.last_sync = dt_util.utcnow()
         self.state.failure_stage = self.state.failure_reason = None
         ir.async_delete_issue(self.hass, DOMAIN, self._unsupported_issue_id)
