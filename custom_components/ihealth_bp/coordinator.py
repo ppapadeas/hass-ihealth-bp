@@ -290,7 +290,7 @@ class IHealthBPCoordinator(ActiveBluetoothDataUpdateCoordinator[None]):
         pending = dict(self.store.pending_display)
         if pending:
             wanted = replace(display, **pending)
-            if wanted != display:
+            if wanted != display and session.display_supported:
                 await session.set_display(wanted)
                 display = wanted
             await self.store.async_clear_pending_display(pending)

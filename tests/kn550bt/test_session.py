@@ -164,3 +164,26 @@ def test_variant_detection():
     assert variant_from_service_uuids([AV10], "KN-550BT") is Variant.BPAV10
     assert variant_from_service_uuids(["0000180a-0000-1000-8000-00805f9b34fb"], "x") is None
     assert not Variant.DEV.untested and Variant.BPAV21.untested and Variant.BPAV10.untested
+
+
+async def test_legacy_cuff_without_display_settings_is_not_asked():
+    # A BPAV10 cuff (capability byte 8 = 0) acknowledges the get-display command but
+    # never answers it; asking would burn a timeout out of its short radio window.
+    cuff = FakeCuff()
+    session = KN550BTSession(cuff, Variant.BPAV10, timeout=1.0)
+    session._capabilities = Capabilities(memory_groups=1, capacity=99, display_settable=False)
+    assert not session.display_supported
+    assert await session.get_display() == DisplaySettings(backlight=False, clock=False)
+    assert cuff.received == []
+
+
+def test_display_support_follows_capabilities_only_on_legacy_firmware():
+    no_display = Capabilities(memory_groups=1, capacity=99, display_settable=False)
+    with_display = Capabilities(memory_groups=1, capacity=99, display_settable=True)
+    dev = KN550BTSession(FakeCuff(), Variant.DEV)
+    dev._capabilities = no_display
+    assert dev.display_supported  # current firmware keeps its tested behaviour
+    legacy = KN550BTSession(FakeCuff(), Variant.BPAV21)
+    assert legacy.display_supported  # capabilities not read yet
+    legacy._capabilities = with_display
+    assert legacy.display_supported

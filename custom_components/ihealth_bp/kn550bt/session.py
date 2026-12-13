@@ -89,6 +89,7 @@ class KN550BTSession:
         self._pending_writes: set[asyncio.Task] = set()
         self._write_response = False
         self.info: DeviceInfo | None = None
+        self._capabilities: Capabilities | None = None
 
     # --- transport -------------------------------------------------------------
 
@@ -216,12 +217,27 @@ class KN550BTSession:
     async def set_clock(self, now: datetime) -> Capabilities:
         data = (await self._request("clock", p.function_info_payload(now), p.CMD_FUNCTION_INFO)).data
         if len(data) >= 9:
-            return Capabilities(
+            caps = Capabilities(
                 memory_groups=data[2],
                 capacity=data[7] * 256 + data[3],
                 display_settable=bool(data[8] & 0x03),
             )
-        return Capabilities(memory_groups=1, capacity=0, display_settable=False)
+        else:
+            caps = Capabilities(memory_groups=1, capacity=0, display_settable=False)
+        self._capabilities = caps
+        return caps
+
+    @property
+    def display_supported(self) -> bool:
+        """False when a legacy cuff says it has no display settings.
+
+        Such a cuff acknowledges the get-display command but never answers it, which
+        would cost a full timeout out of its ~10 s radio window. The current firmware
+        keeps its tested behaviour and is always asked.
+        """
+        if self._variant is Variant.DEV or self._capabilities is None:
+            return True
+        return self._capabilities.display_settable
 
     async def battery(self) -> int:
         data = (await self._request("battery", p.cmd(p.CMD_BATTERY, 0, 0, 0), p.CMD_BATTERY)).data
@@ -229,6 +245,9 @@ class KN550BTSession:
         return level if 0 < level <= 100 else 100
 
     async def get_display(self) -> DisplaySettings:
+        if not self.display_supported:
+            _LOGGER.debug("Cuff reports no display settings; not asking")
+            return DisplaySettings(backlight=False, clock=False)
         try:
             pkt = await self._request(
                 "display", p.cmd(p.CMD_GET_DISPLAY, 0, 0, 0), p.CMD_GET_DISPLAY
